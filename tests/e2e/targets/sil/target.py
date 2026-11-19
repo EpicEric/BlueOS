@@ -25,6 +25,7 @@ def free_port() -> int:
 
 class SilTarget(Target):
     name = "sil"
+    runs_docker_images = True
     required_tools = ("docker", "qemu-system-x86_64", "ssh", "sshpass")
 
     def __init__(self) -> None:
