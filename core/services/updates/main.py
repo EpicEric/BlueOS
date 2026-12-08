@@ -6,10 +6,14 @@ import re
 from typing import Any, Dict, Optional
 
 import activation
+import container
+import container_views
+import deployment
 import generations
 import release_manifest
 from api_models import (
     ActivationResponse,
+    DeploymentResponse,
     DownloadResponse,
     ErrorBody,
     GenerationsResponse,
@@ -154,6 +158,18 @@ def activated(outcome: activation.Activation, label: str) -> ActivationResponse:
     )
 
 
+async def delete_container_version(version: int) -> None:
+    """Drop an image from the store, unless it is the one running."""
+    try:
+        await container_views.delete(version)
+    except LookupError as error:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
+    except PermissionError as error:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error)) from error
+    except container.ContainerError as error:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(error)) from error
+
+
 updates_router = APIRouter(
     tags=["updates_v1"],
     route_class=versioned_api_route(1, 0, route_class=ErrorBodyRoute),
@@ -164,11 +180,26 @@ updates_router = APIRouter(
 
 
 @updates_router.get(
+    "/deployment",
+    response_model=DeploymentResponse,
+    summary="What a version is on this vehicle: a NixOS generation, or a container image.",
+)
+async def get_deployment() -> DeploymentResponse:
+    return DeploymentResponse(system=deployment.system())
+
+
+@updates_router.get(
     "/status",
     response_model=StatusResponse,
     summary="Current generation, rollback state and whether a reboot is pending.",
 )
 async def get_status() -> StatusResponse:
+    if deployment.is_container():
+        try:
+            return await container_views.status()
+        except container.ContainerError as error:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(error)) from error
+
     state = await snapshot()
     rolled_back_from = state.state.get("rolledBackFrom")
     pending = state.state.get("pending")
@@ -194,6 +225,12 @@ async def get_status() -> StatusResponse:
     summary="Every generation on the system profile, newest first.",
 )
 async def list_generations() -> GenerationsResponse:
+    if deployment.is_container():
+        try:
+            return await container_views.generations()
+        except container.ContainerError as error:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(error)) from error
+
     state = await snapshot()
     return GenerationsResponse(generations=[state.info(generation) for generation in state.generations])
 
@@ -212,6 +249,14 @@ async def list_generations() -> GenerationsResponse:
 async def activate_generation(
     generation: int, mode: activation.ActivationMode = activation.ActivationMode.SWITCH
 ) -> ActivationResponse:
+    if deployment.is_container():
+        try:
+            return await container_views.activate(generation)
+        except LookupError as error:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
+        except container.ContainerError as error:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(error)) from error
+
     state = await snapshot()
     target = state.generation(generation)
     if target is None:
@@ -235,6 +280,10 @@ async def activate_generation(
     summary="Delete a generation.",
 )
 async def delete_generation(generation: int) -> None:
+    if deployment.is_container():
+        await delete_container_version(generation)
+        return
+
     state = await snapshot()
     target = state.generation(generation)
     if target is None:
@@ -260,6 +309,19 @@ async def delete_generation(generation: int) -> None:
     summary="Restart the running generation without changing it.",
 )
 async def restart() -> ActivationResponse:
+    if deployment.is_container():
+        try:
+            await container.restart()
+        except container.ContainerError as error:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(error)) from error
+
+        return ActivationResponse(
+            toplevel="",
+            reboot_required=False,
+            message="Restarting the BlueOS services.",
+            log="",
+        )
+
     state = await snapshot()
     running = state.current()
     outcome = await activate(
@@ -279,6 +341,12 @@ async def restart() -> ActivationResponse:
     summary="Published builds this vehicle can download.",
 )
 async def list_releases() -> ReleasesResponse:
+    if deployment.is_container():
+        # There is no published manifest for a container deployment: what is
+        # available is whatever the registry holds, and this service does not
+        # query it. The local store is what /generations reports.
+        return ReleasesResponse(releases=[], error=container_views.not_available("The release list"))
+
     try:
         return ReleasesResponse(
             releases=await release_manifest.published(release_manifest.manifest_url(), release_manifest.board())
@@ -298,6 +366,11 @@ async def list_releases() -> ReleasesResponse:
 async def activate_release(
     version: str, mode: activation.ActivationMode = activation.ActivationMode.SWITCH
 ) -> ActivationResponse:
+    if deployment.is_container():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=container_views.not_available("Installing a release")
+        )
+
     target = await published_release(version)
 
     # Activation sets the profile to the store path directly. Realising first
@@ -313,6 +386,15 @@ async def activate_release(
     summary="Download a published build into the store.",
 )
 async def download_release(version: str) -> DownloadResponse:
+    if deployment.is_container():
+        # In a container deployment "downloading a release" is pulling an image,
+        # and the version names the reference to pull.
+        try:
+            reference = await container_views.pull_reference(version)
+        except container.ContainerError as error:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(error)) from error
+        return DownloadResponse(toplevel=reference, message=f"Downloaded {version}.")
+
     target = await published_release(version)
     await realise(target.toplevel)
     return DownloadResponse(toplevel=target.toplevel, message=f"Downloaded {version}.")
@@ -332,6 +414,12 @@ async def download_release(version: str) -> DownloadResponse:
 async def activate_toplevel(
     request: ToplevelRequest, mode: activation.ActivationMode = activation.ActivationMode.SWITCH
 ) -> ActivationResponse:
+    if deployment.is_container():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=container_views.not_available("Installing by store path, which has no meaning for a container"),
+        )
+
     toplevel = request.toplevel.strip()
 
     if not is_store_path(toplevel):

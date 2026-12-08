@@ -11,9 +11,7 @@ import Vue from 'vue'
 import NotSafeOverlay from '@/components/common/NotSafeOverlay.vue'
 import VersionChooserDocker from '@/components/version-chooser/VersionChooser.vue'
 import VersionChooserNixos from '@/components/version-chooser/VersionChooserNixos.vue'
-import use_nixos_updates from '@/utils/updates_backend'
-
-const version_chooser_component = use_nixos_updates ? VersionChooserNixos : VersionChooserDocker
+import { useNixosUpdates } from '@/utils/updates_backend'
 
 export default Vue.extend({
   name: 'VersionChooserView',
@@ -21,8 +19,8 @@ export default Vue.extend({
     NotSafeOverlay,
   },
   computed: {
-    chooser() {
-      return version_chooser_component
+    chooser(): typeof Vue {
+      return useNixosUpdates() ? VersionChooserNixos : VersionChooserDocker
     },
   },
 })

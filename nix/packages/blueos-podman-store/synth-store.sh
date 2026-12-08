@@ -34,9 +34,9 @@
 # therefore has to run in the same fakeroot session, or it would stat the real
 # directories and see no device nodes.
 #
-# The store ships its images *unnamed*. A name added at boot by `podman tag` is
-# written to the writable store, and a name shipped here would then be listed a
-# second time in `podman images` and in the version chooser's list.
+# The store ships each image's name inside its record, so nothing has to be
+# tagged at boot: a name added later by `podman tag` is copied into the writable
+# store and resolves its layers against that store alone, which has none of them.
 set -euo pipefail
 
 store=${1:?usage: synth-store.sh <store-dir> <output.sqfs> <work-dir>}
@@ -200,15 +200,11 @@ while read -r archive reference; do
 
     printf '%s %s\n' "$image_id" "$(qualify "$reference")" >> "$tag_lines"
 
-    # The name goes into the record itself. `podman tag` would instead copy the
-    # record into the writable store, and that copy resolves its layers against
-    # the writable store alone, which has none of them: the image lists but
-    # cannot run. A name written here is honoured by the read-only store as is,
-    # so nothing has to be tagged at boot.
-    #
-    # The core image also answers to `:factory`, the rollback target the version
-    # chooser falls back to, for the same reason: naming it here keeps it
-    # readable instead of forcing a copy.
+    # The name goes into the record itself, so a shipped tag needs no boot-time
+    # tagging. `podman tag` would copy the record into the writable store, and
+    # that copy resolves its layers only through that store; a name written here
+    # is honoured by the read-only store as is. `current` is still tagged at
+    # boot, because it is the pointer a generation activation moves.
     qualified=$(qualify "$reference")
     names="$qualified"
     case "$qualified" in

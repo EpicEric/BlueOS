@@ -167,12 +167,6 @@ in
         description = "Repository the BlueOS container runs from.";
       };
 
-      bootstrapImage = mkOption {
-        type = types.str;
-        default = "bluerobotics/blueos-bootstrap";
-        description = "Repository of the bootstrap container, which a guest no longer runs.";
-      };
-
       images = mkOption {
         type = types.listOf (
           types.submodule {

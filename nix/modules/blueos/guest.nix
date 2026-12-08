@@ -1,24 +1,19 @@
-# BlueOS running in Podman on a NixOS host: the container layout install.sh
-# produces on Raspbian, with NixOS owning the operating system underneath.
+# BlueOS running in Podman on a NixOS host, with NixOS owning the operating
+# system underneath.
 #
-# Only the bootstrap container is NixOS's business, and only its creation. That
-# container is the same one install.sh creates: it reads startup.json and runs
-# blueos-core itself, so the version chooser and the factory reset keep working
-# by rewriting that file and restarting the container, exactly as on Raspbian.
+# Systemd starts the core container from whatever the `current` tag names. Each
+# generation records its image in release.json, so activating one moves `current`
+# and rolling back moves it back: the generation is the version, the tag is the
+# live pointer.
 #
-# That is also why this does not use virtualisation.oci-containers, which removes
-# and re-creates its container on every start. The version chooser switches
-# bootstrap by renaming the container to bootstrap-backup and creating a new one
-# under the old name, and remove-and-run on boot would silently undo that. This
-# mirrors install.sh instead: `podman create` once, `podman start` every boot.
+# `podman run --rm` rather than virtualisation.oci-containers because `current`
+# moves outside generation switches, and re-creating the container from a
+# declared image would undo that.
 #
-# Podman rather than Docker because of the image store. `additionalimagestores`
-# lets a read-only store be added as lower layers, so the images a card carries
-# are never unpacked: the squashfs is mounted and its layers are used in place.
-# A pull or load of an image already in that store reuses those layers instead
-# of extracting them, and the writable store stays at a few hundred kilobytes.
-# Docker has no such option, so on Docker every card has to unpack the whole
-# store once into /var/lib/docker, which is most of a three-minute first boot.
+# Podman rather than Docker because `additionalimagestores` lets a read-only
+# store be added as lower layers, so the images a card carries are never
+# unpacked. Docker has no equivalent, so every Docker card unpacks the whole
+# store once into /var/lib/docker.
 #
 # Podman serves the Docker API on the same /run/docker.sock, and the version
 # chooser and bootstrap only ever speak that API, so the BlueOS side of this is
@@ -62,16 +57,20 @@ let
 
   coreRepository = qualify cfg.container.coreImage;
 
-  # The image this generation runs, the mutable pointer the container starts
-  # from, and the rollback target the version chooser reports.
+  # The image this generation runs, and the mutable pointer the container starts
+  # from.
   pinned = "${coreRepository}:${cfg.container.tag}";
   current = "${coreRepository}:current";
-  factory = "${coreRepository}:factory";
 
   # Which generation was last converged onto `current`. Manual tag moves have to
   # survive reboots, so the converge step only acts when this records a
   # different generation than the one running.
   appliedMarker = "/var/lib/blueos/updates/applied-container";
+
+  # The image under a deadline, so that restarting the container does not restart
+  # the clock. Cleared when a rollback rejects it, so the same image can be tried
+  # again.
+  judgedImage = "/var/lib/blueos/updates/judged-image";
 
   # What the services check to recognise a NixOS host. NixOS does not create
   # /etc/NIXOS itself, so it is written as an empty file and bound; keeping it a
@@ -129,9 +128,15 @@ let
   #
   # The store is built from whatever blueos-release names, so this is the switch
   # that decides whether a card mounts its images or unpacks them on first boot.
-  bakedStore = pkgs.callPackage ../../packages/blueos-podman-store {
-    inherit (cfg.container) images;
-  };
+  # Null when the card carries no images, which is what `offline = false` asks
+  # for: there is nothing to pack, and the boot pulls instead.
+  bakedStore =
+    if cfg.container.images == [ ] then
+      null
+    else
+      pkgs.callPackage ../../packages/blueos-podman-store {
+        inherit (cfg.container) images;
+      };
 
   # Where bakedStore is mounted. Naming it rather than deriving it keeps the
   # storage.conf drop-in, the mount unit and the bootstrap unit in agreement.
@@ -250,6 +255,70 @@ let
     }
   '';
 
+  # Points `current` at the image the running generation names. Separate from the
+  # boot-time prepare so that a rollback can run exactly the same convergence
+  # without going through the once-per-generation marker below.
+  converge = pkgs.writeShellApplication {
+    name = "blueos-core-converge";
+    runtimeInputs = [ podman pkgs.coreutils pkgs.gawk ];
+    text = ''
+      desired=$1
+      if [ -z "$desired" ]; then
+        echo "the running generation names no container image, leaving current alone" >&2
+        exit 0
+      fi
+
+      # Resolve the name against the store's own copy rather than against
+      # whatever podman happens to report first. A writable record left by an
+      # earlier boot can own the same name at a different id, and after the
+      # card's store is replaced that id is the previous build: tagging by name
+      # would then converge onto the image the update was meant to replace.
+      #
+      # The ReadOnly column is what tells the two apart, measured on a Pi 4:
+      # records the store provides report true, records a `podman tag` created
+      # report false.
+      resolve() {
+        podman images --format '{{.Repository}}:{{.Tag}}|{{.Id}}|{{.ReadOnly}}' 2>/dev/null \
+          | awk -F'|' -v want="$1" '$1 == want && $3 == "true" { print $2; exit }'
+      }
+
+      store_id=$(resolve "$desired")
+      if [ -z "$store_id" ]; then
+        echo "the running generation names $desired, which this card's store does not carry" >&2
+        echo "leaving current alone so the container can still start" >&2
+        exit 1
+      fi
+
+      # Anything writable holding that name at a different id is a leftover whose
+      # layers belong to a store that is no longer mounted. It would shadow the
+      # store's copy for every consumer, not just this one, so it goes.
+      podman images --format '{{.Repository}}:{{.Tag}}|{{.Id}}|{{.ReadOnly}}' 2>/dev/null \
+        | awk -F'|' -v want="$desired" -v keep="$store_id" \
+            '$1 == want && $3 == "false" && $2 != keep { print $2 }' \
+        | while read -r stale; do
+            echo "dropping stale writable record $stale holding the name of $desired" >&2
+            podman image rm --force "$stale" > /dev/null 2>&1 || true
+          done
+
+      podman tag "$store_id" ${current} > /dev/null
+
+      # Confirms the pointer resolves to something that can actually start. The
+      # check matters because a tag can point at a record whose layers are gone,
+      # and because the container unit refuses to pull (--pull=never), so a
+      # broken pointer would stop BlueOS rather than quietly fetch a replacement.
+      if ! timeout 60 podman run --rm --pull=never --log-driver=none --entrypoint /bin/sh ${current} \
+        -c "test -s ${coreSentinel}" > /dev/null 2>&1; then
+        echo "${current} does not run after pointing it at $desired" >&2
+        stale=$(podman image inspect -f '{{.Id}}' ${current} 2>/dev/null || true)
+        if [ -n "$stale" ] && [ "$stale" != "$store_id" ]; then
+          podman image rm --force "$stale" > /dev/null 2>&1 || true
+        fi
+        podman tag "$store_id" ${current} > /dev/null || true
+        exit 1
+      fi
+    '';
+  };
+
   # Brings the store to the state this boot needs, then points `current` at the
   # image the running generation names.
   prepareScript = ''
@@ -277,10 +346,6 @@ let
     # generation, so activating one changes what this reads and rolling back
     # changes it back: that is the whole mechanism.
     desired=$(sed -n 's/.*"container":"\([^"]*\)".*/\1/p' /etc/blueos/release.json)
-    if [ -z "$desired" ]; then
-      echo "the running generation names no container image, leaving current alone" >&2
-      exit 0
-    fi
 
     # Only converge when the generation changed. A manual
     # 'podman tag <new> current' has to survive reboots, and re-applying the
@@ -290,38 +355,65 @@ let
       exit 0
     fi
 
-    if ! have "$desired"; then
-      echo "the running generation names $desired, which is not in the store" >&2
-      echo "leaving current alone so the container can still start" >&2
+    # Exits non-zero when the image is not in the store, which a rollback treats
+    # as a failed convergence but a boot does not: the previous image is still on
+    # `current`, and starting it beats not starting BlueOS at all.
+    if ! ${lib.getExe converge} "$desired"; then
+      echo "${current} was left pointing at the previous image" >&2
       exit 0
-    fi
-
-    # The gate showed a tag on a read-only-store image *moves* the name rather
-    # than adding a second one, so this is safe to repeat.
-    podman tag "$desired" ${current} > /dev/null
-
-    # A writable record can outlive the store it was built against: the card
-    # carries a new squashfs, the record still owns the name, and its layers are
-    # in the old one. It resolves and then fails to run. Re-tagging does not
-    # help because the name is not the problem, so the record is dropped by id
-    # and the tag re-applied from the read-only original.
-    #
-    # Testing "does it run" rather than "is it a duplicate" is what makes this
-    # cover every version of that staleness, including one this code cannot
-    # predict.
-    if ! podman run --rm --log-driver=none --entrypoint /bin/sh ${current} \
-      -c "test -s ${coreSentinel}" > /dev/null 2>&1; then
-      echo "${current} does not run, dropping the writable record holding it" >&2
-      stale=$(podman image inspect -f '{{.Id}}' ${current} 2>/dev/null || true)
-      if [ -n "$stale" ]; then
-        podman image rm --force "$stale" > /dev/null 2>&1 || true
-      fi
-      podman tag "$desired" ${current} > /dev/null
     fi
 
     mkdir -p $(dirname ${appliedMarker})
     printf '%s\n' "$running" > ${appliedMarker}
   '';
+  # Whether `current` names something other than the generation's image, and if so
+  # arms the deadline for it. Runs before every container start, which is both
+  # cheap and the right moment: the container about to start is what the deadline
+  # judges.
+  #
+  # A name cannot tell a tag move from a reboot, so the comparison is by image id.
+  # `judgedImage` is what stops a restart from re-arming: once an image has been
+  # put under a deadline it has already been judged, and the next restart of a
+  # container that is still under that deadline, or one that has since confirmed,
+  # must not push the deadline out again. A rollback clears it, so deploying the
+  # same image again after it was rejected is armed afresh.
+  armIfMoved = pkgs.writeShellApplication {
+    name = "blueos-core-arm-if-moved";
+    runtimeInputs = [ podman pkgs.coreutils pkgs.gawk ];
+    text = ''
+      desired=$(sed -n 's/.*"container":"\([^"]*\)".*/\1/p' /etc/blueos/release.json)
+      if [ -z "$desired" ]; then
+        exit 0
+      fi
+
+      want=$(podman images --format '{{.Repository}}:{{.Tag}}|{{.Id}}|{{.ReadOnly}}' 2>/dev/null \
+        | awk -F'|' -v want="$desired" '$1 == want && $3 == "true" { print $2; exit }')
+      have=$(podman image inspect -f '{{.Id}}' ${current} 2>/dev/null || true)
+
+      # Back on the generation's image, so nothing is outstanding. Dropping the
+      # record here is what lets the same image be deployed and judged again
+      # after it was reverted, which is the ordinary retry after a bad pull.
+      if [ -n "$want" ] && [ "$want" = "$have" ]; then
+        rm -f ${judgedImage}
+        exit 0
+      fi
+
+      # A missing store copy means the converge step already reported it, and
+      # arming would roll back to an image this card does not carry.
+      if [ -z "$want" ] || [ -z "$have" ]; then
+        exit 0
+      fi
+
+      if [ "$have" = "$(cat ${judgedImage} 2>/dev/null || true)" ]; then
+        exit 0
+      fi
+
+      ${lib.getExe cfg.rollback.armImage} "$have"
+      mkdir -p "$(dirname ${judgedImage})"
+      printf '%s\n' "$have" > ${judgedImage}
+    '';
+  };
+
 in
 {
   imports = [
@@ -330,6 +422,10 @@ in
     # The generation records which image it runs, which is what the converge
     # step reads. Without this the guest has no release.json at all.
     ./version.nix
+    # Same machinery as the native deployment: the generation is still the thing
+    # an update moves, and a generation that boots but whose container never
+    # comes up has to be given up on.
+    ./rollback.nix
   ];
 
   config = mkIf cfg.enable {
@@ -346,19 +442,41 @@ in
       }
     ];
 
+    # Importing rollback.nix gives the machinery; this turns it on. A guest card
+    # needs it for the same reason a native one does: an update that boots but
+    # whose BlueOS never answers has to be given up on, and that is the case the
+    # bootloader cannot see.
+    services.blueos.rollback.enable = mkDefault true;
+
     # The generation's own answer to "which image do I run". Defaulted from the
     # tag the card ships, so a build that says nothing still names something.
     services.blueos.container.containerImage = mkDefault pinned;
 
-    # rpi/common.nix gives both deployments a bootcount U-Boot, but only
-    # native.nix imports rollback.nix, which is what writes the good.conf its
-    # altbootcmd boots and what clears /bootcount. Left alone, a guest card
-    # counts up in /bootcount until it passes the boot limit and then fails to
-    # boot with no fallback, so the guest takes the same U-Boot without the
-    # bootcount support.
-    hardware.raspberry-pi.firmware.uboot.package = lib.mkForce (
-      pkgs.callPackage ../../packages/uboot-rpi { bootcount = false; }
-    );
+    # Restores what the running generation names, which is the same convergence
+    # boot performs. A generation switch cannot do this: an image change leaves
+    # the profile where it is, so there is nothing to move back, only the tag.
+    #
+    # Clearing the marker is what lets the rejected image be deployed again later;
+    # without it the arming step would treat the retry as already judged.
+    services.blueos.rollback.imageRollback = ''
+      rm -f ${judgedImage}
+      ${lib.getExe converge} "$(sed -n 's/.*"container":"\([^"]*\)".*/\1/p' /etc/blueos/release.json)"
+      ${config.systemd.package}/bin/systemctl restart blueos-core.service
+    '';
+
+    # The target rollback.nix looks for. A unit listed here is what it judges, so
+    # the container has to be in it: it is the only thing whose health says
+    # whether an image change worked.
+    systemd.targets.blueos = {
+      description = "BlueOS";
+      wantedBy = [ "multi-user.target" ];
+    };
+
+    # rpi/common.nix gives both deployments a bootcount U-Boot, and rollback.nix
+    # is imported here too, so the counter has something to fall back to: it
+    # writes the good.conf altbootcmd boots and clears /bootcount once a
+    # generation confirms. Without that import the counter would climb until the
+    # board stopped booting, which is why the two are wired together.
 
     # The store replaces the archives rather than joining them: once it is
     # mounted there is nothing left to `podman load`, so shipping the archives
@@ -435,12 +553,35 @@ in
             "local-fs.target"
           ]
           ++ lib.optional (bakedStore != null) "blueos-podman-store.service";
-        requires = [ "podman.service" ];
-        path = [ podman ];
+        # Required, not merely ordered: without the mount the images the card
+        # carries are invisible, and everything downstream would either fail
+        # obscurely or go looking for them in a registry.
+        requires =
+          [ "podman.service" ]
+          ++ lib.optional (bakedStore != null) "blueos-podman-store.service";
+        path = [
+          podman
+          # The script uses timeout, awk and sed to resolve names against the
+          # store; with only podman on PATH they would not be found, and systemd
+          # would report 203/EXEC rather than the missing tool.
+          pkgs.coreutils
+          pkgs.gawk
+          pkgs.gnused
+        ];
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
-          TimeoutStartSec = 0;
+          # Bounded even though loading archives is slow: an unbounded oneshot
+          # can hang the boot with no way to see why. Fifteen minutes is well
+          # past the worst measured load and still finite.
+          TimeoutStartSec = lib.mkDefault "15min";
+          # The container unit requires this one, so a failed pull would stop
+          # BlueOS outright and Restart= on the container does not cover a
+          # dependency failing. Retrying here is what the bootstrap's loop did:
+          # a card that boots without a network or with a wrong clock (a Pi has
+          # no RTC, and registry certificates validate by date) keeps trying.
+          Restart = "on-failure";
+          RestartSec = 10;
         };
         script = prepareScript;
       };
@@ -451,25 +592,44 @@ in
       # instead of being masked by a container created earlier.
       blueos-core = {
         description = "BlueOS core";
-        wantedBy = [ "multi-user.target" ];
+        # Also in blueos.target, which is what rollback.nix judges: the container
+        # is the only unit in a guest whose health says whether the generation
+        # works.
+        wantedBy = [
+          "multi-user.target"
+          "blueos.target"
+        ];
         after = [
           "podman.service"
           "blueos-core-prepare.service"
         ];
-        requires = [
-          "podman.service"
-          "blueos-core-prepare.service"
+        # Wanted, not required: a failed or slow prepare would otherwise hold
+        # the container's start job, and multi-user.target with it, for the
+        # length of a pull. With --pull=never the container instead fails at
+        # once when the image is not there yet and Restart= retries it, which is
+        # how a card that boots before its network still comes up.
+        wants = [ "blueos-core-prepare.service" ];
+        requires = [ "podman.service" ];
+        path = [
+          podman
+          pkgs.coreutils
+          pkgs.gawk
         ];
-        path = [ podman ];
         serviceConfig = {
           Type = "exec";
           Restart = "always";
           RestartSec = 5;
           TimeoutStartSec = 0;
           TimeoutStopSec = 60;
+          # Before anything starts from `current`, record whether the tag was
+          # moved away from the generation's image. That is the only place a
+          # deploy is visible: it changes no generation, so the pre-switch check
+          # never fires for it.
+          ExecStartPre = "${lib.getExe armIfMoved}";
           ExecStart =
-            "${podman}/bin/podman run --rm --name ${container} --network host --privileged"
+            "${podman}/bin/podman run --rm --name ${container} --network host --privileged --pull=never"
             + " --env ${lib.escapeShellArg "BLUEOS_ENVIRONMENT_FILE=${environmentInContainer}"}"
+            + " --env ${lib.escapeShellArg "BLUEOS_DEPLOYMENT=container"}"
             + " --env-file ${environmentOnHost}"
             + lib.concatStrings (lib.mapAttrsToList volumeArg coreBinds)
             + " "

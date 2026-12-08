@@ -38,10 +38,12 @@ pkgs.testers.runNixOSTest {
           board = "pi4";
           raspberryPi.enable = false;
           container.tag = "master";
-          # The prebuilt release archives, so this exercises the baked-store
-          # path: the module synthesizes the squashfs and the mount unit puts
-          # it in place before Podman starts.
-          container.images = release.images;
+          # The prebuilt release archive, so this exercises the baked-store path:
+          # the module synthesizes the squashfs and the mount unit puts it in
+          # place before Podman starts. Only the core: the bootstrap is no
+          # longer run by anything, and the guest asserts that every image it
+          # ships is the tag its generation names.
+          container.images = [ release.core ];
         };
 
         virtualisation.diskSize = 8192;
@@ -76,8 +78,10 @@ pkgs.testers.runNixOSTest {
     probe("rw-store-bytes", "du -sB1 /var/lib/containers/storage | cut -f1")
     probe("rw-layer-content", "for d in /var/lib/containers/storage/overlay/*/diff; do echo \"$d: $(ls -A \"$d\" | wc -l)\"; done")
     probe("store-unit", "systemctl show blueos-podman-store.service -p ActiveState -p Result")
-    probe("bootstrap-unit", "systemctl show blueos-bootstrap.service -p ActiveState -p Result")
-    probe("startup-tag", "jq -r .core.tag /root/.config/blueos/bootstrap/startup.json")
+    probe("core-prepare-unit", "systemctl show blueos-core-prepare.service -p ActiveState -p Result")
+    probe("core-unit", "systemctl show blueos-core.service -p ActiveState -p Result")
+    probe("current-tag", "podman image inspect -f '{{.Id}}' docker.io/bluerobotics/blueos-core:current 2>&1")
+    probe("release-image", "jq -r .container /etc/blueos/release.json")
     probe("ordering", "systemctl show podman.service -p After | tr ' ' '\n' | grep -c blueos-podman-store")
   '';
 }

@@ -22,6 +22,7 @@ import i18n, { initI18n } from './i18n'
 import vuetify from './plugins/vuetify'
 import router from './router'
 import store from './store'
+import { resolveUpdatesBackend } from './utils/updates_backend'
 
 Vue.use(VueTooltipDirective, {
   component: DefaultTooltip,
@@ -69,6 +70,10 @@ consoleLogger.initialize().catch((error) => {
 
 initI18n()
   .then(async () => {
+    // Before the app, because the router imports views that pick an update
+    // backend as they are evaluated, and the answer comes from the backend.
+    await resolveUpdatesBackend()
+
     const { default: App } = await import('./App.vue')
     new Vue({
       router,

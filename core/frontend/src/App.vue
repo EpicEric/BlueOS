@@ -380,7 +380,7 @@
     </v-main>
     <ethernet-updater />
     <mavlink-updater />
-    <blueos-new-version-notificator />
+    <component :is="new_version_notificator" />
     <Wizard @start-tour="setStartTour" />
     <alerter />
     <VTour
@@ -409,7 +409,7 @@ import wifi from '@/store/wifi'
 import { Service } from '@/types/helper'
 import { convertGitDescribeToTag, convertGitDescribeToUrl } from '@/utils/helper_functions'
 import updateTime from '@/utils/update_time'
-import use_nixos_updates from '@/utils/updates_backend'
+import { useNixosUpdates } from '@/utils/updates_backend'
 import * as VCU from '@/utils/version_chooser'
 
 import Alerter from './components/app/Alerter.vue'
@@ -466,7 +466,8 @@ export default Vue.extend({
     'backend-status-checker': BackendStatusChecker,
     Alerter,
     'vehicle-banner': VehicleBanner,
-    'blueos-new-version-notificator': use_nixos_updates ? NewVersionNotificatorNixos : NewVersionNotificatorDocker,
+    NewVersionNotificatorDocker,
+    NewVersionNotificatorNixos,
     SystemCheckerTrayMenu,
     VehicleRebootRequiredTrayMenu,
     OnBoardComputerRequiredTrayMenu,
@@ -489,6 +490,9 @@ export default Vue.extend({
     start_tour: false,
   }),
   computed: {
+    new_version_notificator(): typeof Vue {
+      return useNixosUpdates() ? NewVersionNotificatorNixos : NewVersionNotificatorDocker
+    },
     widgets(): TopBarWidget[] {
       const widgets = [
         {
@@ -828,7 +832,7 @@ export default Vue.extend({
         // Invalid URL, ignore
       }
     })
-    this.bootstrap_version = use_nixos_updates ? undefined : await VCU.loadBootstrapCurrentVersion()
+    this.bootstrap_version = useNixosUpdates() ? undefined : await VCU.loadBootstrapCurrentVersion()
   },
 
   beforeDestroy() {

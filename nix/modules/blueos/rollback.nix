@@ -39,6 +39,14 @@ let
     lib.filterAttrs (_: unit: lib.elem "blueos.target" (unit.wantedBy or [ ])) config.systemd.services
   );
 
+  # One statement per unit rather than a loop over the list: the guest has a
+  # single member, and shellcheck reads a one-item `for` as a quoting mistake.
+  failedUnitChecks = lib.concatMapStringsSep "\n" (unit: ''
+    case "$(${config.systemd.package}/bin/systemctl is-failed ${unit}.service || true)" in
+      failed) echo "${unit}.service failed to start" >&2; failed=1 ;;
+    esac
+  '') blueosUnits;
+
   arm = pkgs.writeShellApplication {
     name = "blueos-rollback-arm";
     runtimeInputs = [ pkgs.coreutils ];
@@ -87,14 +95,21 @@ let
     name = "blueos-health-check";
     text = ''
       failed=0
-      for unit in ${lib.concatMapStringsSep " " (u: "${u}.service") blueosUnits}; do
-        case "$(${config.systemd.package}/bin/systemctl is-failed "$unit" || true)" in
-          failed) echo "$unit failed to start" >&2; failed=1 ;;
-        esac
-      done
+      ${failedUnitChecks}
       [ "$failed" -eq 0 ]
 
-      ${pkgs.curl}/bin/curl --fail --silent --max-time 30 http://127.0.0.1/status > /dev/null
+      # Retried because a container deployment restarts BlueOS from the image
+      # rather than from units that are already up: the container is running
+      # seconds before anything inside it answers, and one early probe would
+      # read that as a failed update.
+      deadline=$(( $(date +%s) + ${toString cfg.startupGraceSeconds} ))
+      until ${pkgs.curl}/bin/curl --fail --silent --max-time 30 http://127.0.0.1/status > /dev/null; do
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+          echo "BlueOS did not answer /status within ${toString cfg.startupGraceSeconds}s" >&2
+          exit 1
+        fi
+        sleep 2
+      done
 
       ${cfg.healthCheck}
     '';
@@ -164,12 +179,77 @@ let
     '';
   };
 
+  # An image change moves `current`, which the pre-switch check never sees: it
+  # fires on a profile switch, and the profile does not move. Only the deadline
+  # is armed, never the bootcount: the generation is untouched, so the board
+  # always boots, and the counter would only send a card back to an older
+  # generation after three ordinary reboots.
+  armImageScript = pkgs.writeShellApplication {
+    name = "blueos-rollback-arm-image";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = ''
+      pending=$1
+      if [ -z "$pending" ]; then
+        exit 0
+      fi
+
+      # A container that is unhealthy restarts many times; re-arming on each
+      # would push the deadline out past every restart.
+      if [ -s ${stateFile} ] && grep -q '"mode":"image"' ${stateFile} \
+        && [ "$(sed -n 's/.*"pending":"\([^"]*\)".*/\1/p' ${stateFile})" = "$pending" ]; then
+        exit 0
+      fi
+
+      # A generation switch has its own deadline and its own way back. Overwriting
+      # it here would lose the profile the pre-switch check recorded, and `mode`
+      # there is the switch action (`switch` or `boot`) rather than `image`.
+      if [ -s ${stateFile} ] && grep -q '"pending"' ${stateFile} \
+        && ! grep -q '"mode":"image"' ${stateFile}; then
+        exit 0
+      fi
+
+      mkdir -p ${stateDir}
+      printf '{"pending":"%s","mode":"image"}\n' "$pending" > ${stateFile}.tmp
+      mv ${stateFile}.tmp ${stateFile}
+
+      ${config.systemd.package}/bin/systemctl restart blueos-rollback.timer 2>/dev/null || true
+
+      # The bootcount is deliberately left alone. A generation switch can leave a
+      # kernel that never reaches userspace, which is what the counter covers; an
+      # image change leaves the generation untouched, so the board always boots
+      # and the counter would only turn three ordinary reboots inside one
+      # deadline into a boot into an older generation.
+    '';
+  };
+
   rollback = pkgs.writeShellApplication {
     name = "blueos-rollback";
-    runtimeInputs = [ pkgs.coreutils ];
     text = ''
       if ! grep -q '"pending"' ${stateFile} 2>/dev/null; then
         echo "no update pending, nothing to roll back"
+        exit 0
+      fi
+
+      if ${lib.getExe healthCheckScript}; then
+        echo "the running generation is healthy, confirming it"
+        ${lib.getExe confirm}
+        exit 0
+      fi
+
+      # An image change moves no generation, so there is no profile to switch and
+      # no reboot to owe: what has to go back is the container the generation
+      # names, which the deployment's own revert step restores.
+      pending=$(sed -n 's/.*"pending":"\([^"]*\)".*/\1/p' ${stateFile} 2>/dev/null || true)
+      mode=$(sed -n 's/.*"mode":"\([^"]*\)".*/\1/p' ${stateFile} 2>/dev/null || true)
+      if [ "$mode" = image ]; then
+        echo "rolling back to the image the running generation names" >&2
+        ${cfg.imageRollback}
+
+        rm -f ${bootcountFile}
+        printf '{"knownGood":"%s","rolledBackFrom":"%s"}\n' "$(readlink -f ${profile})" "$pending" \
+          > ${stateFile}.tmp
+        mv ${stateFile}.tmp ${stateFile}
+        sync
         exit 0
       fi
 
@@ -177,12 +257,6 @@ let
       if [ -z "$known_good" ] || [ ! -e "$known_good" ]; then
         echo "update pending but no known-good generation recorded, leaving the system alone" >&2
         exit 1
-      fi
-
-      if ${lib.getExe healthCheckScript}; then
-        echo "the running generation is healthy, confirming it"
-        ${lib.getExe confirm}
-        exit 0
       fi
 
       if [ "$(readlink -f ${profile})" = "$known_good" ]; then
@@ -228,6 +302,21 @@ in
       '';
     };
 
+    startupGraceSeconds = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 300;
+      description = ''
+        How long the health check keeps retrying `http://127.0.0.1/status` before
+        treating the generation as unhealthy.
+
+        A deployment that runs BlueOS as a container needs this: the unit is
+        active as soon as Podman execs, while everything inside the image is
+        still starting, so a single probe would call a working update failed.
+        On a deployment where the services run directly the first probe answers
+        and this costs nothing.
+      '';
+    };
+
     settleDelay = lib.mkOption {
       type = lib.types.str;
       internal = true;
@@ -245,6 +334,34 @@ in
         exit treats the generation as failed.
       '';
     };
+
+    imageRollback = lib.mkOption {
+      type = lib.types.lines;
+      default = "";
+      description = ''
+        Command that restores the container image the running generation names,
+        used instead of a profile switch when what was armed is an image change
+        rather than a generation change.
+
+        A generation change is undone by moving the profile back, but an image
+        change leaves the profile alone: only the `current` tag moved, so
+        reverting means re-resolving it from the same `release.json` the
+        deployment converges from on boot.
+      '';
+    };
+
+    armImage = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      internal = true;
+      default = armImageScript;
+      defaultText = lib.literalMD "the module's arming script";
+      description = ''
+        Script that arms the deadline for an image change, given the image id
+        that was moved onto `current`. Called by a deployment that moves the tag
+        outside a generation switch, which the pre-switch check cannot see.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -255,10 +372,9 @@ in
     systemd.services.blueos-boot-health = {
       description = "Confirm the running BlueOS generation";
       wantedBy = [ "multi-user.target" ];
-      after = [
-        "blueos.target"
-        "nginx.service"
-      ];
+      # nginx is where /status answers on the native deployment; in the guest it
+      # is inside the container, and there is no such unit to wait for.
+      after = [ "blueos.target" ] ++ lib.optional (config.systemd.services ? nginx) "nginx.service";
       wants = [ "blueos.target" ];
       serviceConfig = {
         Type = "oneshot";

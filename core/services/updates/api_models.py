@@ -45,6 +45,10 @@ class GenerationsResponse(BaseModel):
     generations: List[GenerationInfo] = Field(..., description="Every generation on the system profile, newest first")
 
 
+class DeploymentResponse(BaseModel):
+    system: str = Field(..., description="What a version on this vehicle is: a `nixos` generation, or a `debian` image")
+
+
 class ActivationResponse(BaseModel):
     toplevel: str = Field(..., description="Store path of the generation the activation starts")
     reboot_required: bool = Field(..., description="Whether the generation only takes effect after a reboot")

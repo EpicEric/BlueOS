@@ -10,7 +10,7 @@ The revision and build date come from the flake's own git metadata (`self.rev`, 
 
 - `options.nix` has the options both deployments need, and `host.nix` the OS settings both need: network stack, udev rules, the directories the container binds, kernel modules and sysctls.
 - `native.nix` runs BlueOS from systemd, one unit per service. It adds the `blueos-core` package and the release metadata.
-- `guest.nix` runs BlueOS in Podman behind `blueos-bootstrap`, and adds the image tag and the units that mount the image store and create and start that container.
+- `guest.nix` runs BlueOS in a Podman container that systemd supervises directly, and adds the units that mount the image store, point `current` at the generation's image, and start the container.
 
 Only `native.nix` is exported as `nixosModules.default`, since the guest deployment is a whole image rather than something to add to an existing system.
 
@@ -66,11 +66,9 @@ The release repo pins a BlueOS commit, tags it on its own schedule, builds the i
 
 ## Guest deployments
 
-`blueos-pi4-guest` and `blueos-pi5-guest` are the same board support and the same SD image as the native ones, but the OS is NixOS while BlueOS stays a set of containers behind `blueos-bootstrap`, as on Raspbian.
+`blueos-pi4-guest` and `blueos-pi5-guest` are the same board support and the same SD image as the native ones, but the OS is NixOS while BlueOS itself runs as a container.
 
-That choice is deliberate. The version chooser runs inside the core container and switches versions by rewriting `startup.json` and killing `blueos-core`; if NixOS owned that container as a systemd unit, every switch would silently come back on the declared image. Owning the bootstrap container instead keeps version switching and factory reset working exactly as they do today.
-
-What NixOS owns is the tag the bootstrap starts from. Moving a vehicle to a new BlueOS is therefore either the version chooser or a rebuild with a different tag:
+What NixOS owns is the tag that container starts from. The image a generation runs is recorded in `release.json`, which is part of the generation, so activating a generation moves the `current` tag and rolling back moves it back. Moving a vehicle to a new BlueOS is therefore the version chooser, a manual `podman tag ...:current`, or a rebuild with a different tag:
 
 ```fish
 nix build .#nixosConfigurations.blueos-pi4-guest.config.system.build.sdImage
@@ -87,11 +85,9 @@ blueos.lib.mkGuestImage {
 }
 ```
 
-The image seeds `/root/.config/blueos/bootstrap/startup.json` on the first boot only, so it never undoes the version the vehicle is on. It also pulls the core image and tags it `:factory` at boot, because that tag has to exist locally for a factory reset to have something to fall back to.
+`blueos-core-prepare` mounts the image store and points `current` at the image the generation names; `blueos-core` runs `podman run --rm` from `current` and restarts it on failure.
 
-That work is a single unit, `blueos-bootstrap`, mirroring what `install/install.sh` does in sequence: load or pull what is missing, tag `:factory`, `podman create` the bootstrap container if it does not already exist, then `podman start` it. It retries indefinitely, so a board that powers up without a network or with a wrong clock (a Pi has no battery-backed RTC, and Docker Hub's certificates validate by date) simply keeps trying until it succeeds. `install/configs/blueos.service` on Raspbian is the equivalent of the last step alone.
-
-The runtime is Podman, serving the Docker API on `/run/docker.sock`, which is the only interface the bootstrap and the version chooser use. `virtualisation.podman.dockerCompat` supplies a `docker` command, so nothing in BlueOS had to change.
+The runtime is Podman, serving the Docker API on `/run/docker.sock`. `virtualisation.podman.dockerCompat` supplies a `docker` command, so nothing in BlueOS had to change.
 
 ### Factory images on the card
 
@@ -115,14 +111,14 @@ Use `lib.mkGuestImage { board = "4"; offline = false; }` for a card that should 
 
 `blueos-podman-store` turns those archives into a Podman image store at build time and packs it as one squashfs file. `blueos-podman-store.service` loop-mounts it read-only at `/run/blueos-store` before `podman.service` starts, and `services.blueos.container` names it in Podman's `additionalimagestores`.
 
-That is the point of the runtime choice. Podman treats an additional store as read-only lower layers, so the images are used where they are: a card boots with **no image extraction at all**, and the writable store stays at a few hundred kilobytes holding nothing but the bootstrap container's empty upper layer. Docker has no equivalent option, which is why a Docker card had to unpack 1.5GB into `/var/lib/docker` on first boot.
+That is the point of the runtime choice. Podman treats an additional store as read-only lower layers, so the images are used where they are: a card boots with **no image extraction at all**, and the writable store holds only the container's own upper layer. Docker has no equivalent option, which is why a Docker card had to unpack 1.5GB into `/var/lib/docker` on first boot.
 
 Two consequences worth knowing:
 
 - **A shipped image is deleted by untagging, not by reclaiming space.** The layers stay in the read-only store, so deleting one and letting the next boot re-tag it costs nothing. That is the deliberate trade for the offline guarantee.
 - **`podman image prune` is safe.** A nameless read-only image counts as dangling, so prune reports it, but it cannot remove it: the store is read-only and Podman only deletes from writable stores. Confirmed, because `chooser.py` runs `prune` on every startup.
 
-The store's images are shipped **without names**. A tag created at boot is written to the writable store, so a name shipped in the read-only store would be listed a second time next to it, and BlueOS would offer every version twice. `store.sqfs.tags` records the tag each shipped image should get, and the boot script applies it by id.
+The store's images carry their names **in their records**, so nothing is tagged at boot. `podman tag` would instead copy the record into the writable store, and that copy resolves its layers against the writable store alone, which has none of them: the image lists but cannot run. Measured on a Pi 4: a boot that tagged `current` left a writable duplicate at the same id, and unmounting the store left the copy un-runnable.
 
 Names are fully qualified on purpose. Podman qualifies an unqualified name with `localhost/`, so tagging `bluerobotics/blueos-core` would create `localhost/bluerobotics/blueos-core` alongside the `docker.io/...` repository the archive carries, and BlueOS lists versions by repository.
 

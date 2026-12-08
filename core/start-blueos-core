@@ -29,6 +29,13 @@ BLUEOS_DISABLE_SERVICES=${BLUEOS_DISABLE_SERVICES:-""}
 # Replace spaces with commas in the disabled services list
 BLUEOS_DISABLE_SERVICES=${BLUEOS_DISABLE_SERVICES// /,}
 
+# On a NixOS guest the container is started by the host and versions are images,
+# so the `updates` service owns them instead of the version chooser. Running both
+# would leave two services believing they manage the BlueOS version.
+if [ "${BLUEOS_DEPLOYMENT:-native}" = "container" ]; then
+    BLUEOS_DISABLE_SERVICES="${BLUEOS_DISABLE_SERVICES},versionchooser"
+fi
+
 # The system may start with full disk, in this case resulting in an unstable behavior.
 # As an attempt to recover the system, lets delete the log files before current boot
 AVAILABLE_SPACE_MB=$(($(stat -f / --format="%a*%S/1024**2")))
