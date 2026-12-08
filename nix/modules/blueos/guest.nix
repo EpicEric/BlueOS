@@ -38,7 +38,7 @@ let
 
   podman = config.virtualisation.podman.package;
 
-  container = "blueos-bootstrap";
+  container = "blueos-core";
 
   # Podman qualifies an unqualified name with localhost/, so tagging with
   # "bluerobotics/blueos-core" would create localhost/bluerobotics/blueos-core
@@ -61,24 +61,67 @@ let
       "docker.io/library/${name}";
 
   coreRepository = qualify cfg.container.coreImage;
-  bootstrapRepository = qualify cfg.container.bootstrapImage;
 
-  core = "${coreRepository}:${cfg.container.tag}";
-  bootstrap = "${bootstrapRepository}:${cfg.container.tag}";
+  # The image this generation runs, the mutable pointer the container starts
+  # from, and the rollback target the version chooser reports.
+  pinned = "${coreRepository}:${cfg.container.tag}";
+  current = "${coreRepository}:current";
   factory = "${coreRepository}:factory";
 
-  # The seed names the repository the bootstrap starts, so it has to follow
-  # coreImage rather than the fork the default file was written for, and it has
-  # to be the qualified name. The bootstrap decides whether an image is present
-  # by comparing this string against image.tags, which Podman only ever reports
-  # as docker.io/...: an unqualified name never matches, so the image the card
-  # already carries looks absent and gets pulled over from the registry.
-  startupJson = pkgs.writeText "blueos-startup.json" (
-    builtins.replaceStrings
-      [ ''"factory"'' ''"bluerobotics/blueos-core"'' ]
-      [ ''"${cfg.container.tag}"'' ''"${coreRepository}"'' ]
-      (builtins.readFile "${cfg.source}/bootstrap/startup.json.default")
-  );
+  # Which generation was last converged onto `current`. Manual tag moves have to
+  # survive reboots, so the converge step only acts when this records a
+  # different generation than the one running.
+  appliedMarker = "/var/lib/blueos/updates/applied-container";
+
+  # What the services check to recognise a NixOS host. NixOS does not create
+  # /etc/NIXOS itself, so it is written as an empty file and bound; keeping it a
+  # top-level entry avoids nesting one bind inside the /etc/blueos bind.
+  nixosMarker = "/etc/NIXOS";
+
+  # What the container sees of the host, taken from bootstrap/startup.json.default
+  # rather than restated, so the two deployments keep binding the same things.
+  # Only the differences are applied on top:
+  #
+  #   - /etc/blueos carries release.json, and so the image the generation names.
+  #     Without it the converge step has nothing to read.
+  #   - the marker above, read-only.
+  #   - configDir, the host directory the bootstrap used to bind to
+  #     /root/.config. EnvironmentManager persists settings there.
+  startupBinds = (builtins.fromJSON (builtins.readFile "${cfg.source}/bootstrap/startup.json.default")).core.binds;
+
+  coreBinds =
+    startupBinds
+    // {
+      "/etc/blueos" = {
+        bind = "/etc/blueos";
+        mode = "rw";
+      };
+      "${nixosMarker}" = {
+        bind = nixosMarker;
+        mode = "ro";
+      };
+      "${configDir}" = {
+        bind = "/root/.config";
+        mode = "rw";
+      };
+    };
+
+  volumeArg = hostPath: spec: " --volume ${lib.escapeShellArg "${hostPath}:${spec.bind}:${spec.mode}"}";
+
+  # The container ran privileged under the bootstrap and still has to: it binds
+  # /dev and /sys and the services reach host hardware through them.
+  #
+  # Environment variables set at runtime, such as MAV_SYSTEM_ID, are persisted by
+  # EnvironmentManager in the directory bound to /root/.config, and handed back
+  # as an --env-file. The bootstrap used to read them out of startup.json, which
+  # does not exist here.
+  #
+  # The two sides see the same file under different paths because the host
+  # directory is bound over /root/.config: written as /root/.config/environment
+  # inside, read as configDir/environment outside.
+  configDir = "/root/.config/blueos/config";
+  environmentInContainer = "/root/.config/environment";
+  environmentOnHost = "${configDir}/environment";
 
   # The images the card carries, already unpacked into a Podman store. When this
   # is present there is nothing to load or pull, so the truncation checks below
@@ -94,41 +137,25 @@ let
   # storage.conf drop-in, the mount unit and the bootstrap unit in agreement.
   storeMount = "/run/blueos-store";
 
-  # The file whose presence proves an image was unpacked completely: its own
-  # entrypoint, which is what a truncated load leaves empty. Checked by reading
-  # it back out of the loaded image, since that is the only way to see what
-  # actually landed in the store.
-  sentinelFor =
-    image:
-    let
-      qualified = qualify image;
-    in
-    if qualified == core then
-      "/usr/bin/start-blueos-core"
-    else if qualified == bootstrap then
-      "/main.py"
-    else
-      throw "services.blueos.container.images: no sentinel known for ${image}";
+  # The container's entrypoint, used to prove an image's layers resolved rather
+  # than merely that its record exists. A truncated load leaves it empty.
+  coreSentinel = "/usr/bin/start-blueos-core";
 
-  # Only needed when the card does not carry the images itself.
+  # Only needed when the card carries archives rather than a store.
   pullScript = ''
-    # bootstrap, and core when the card does not carry it. A pull can be cut
-    # short the same way a load can, so a truncated image is dropped and
-    # fetched again rather than trusted. Anything load() already proved good is
-    # skipped, since verifying it again would start a container for nothing.
-    while read -r image sentinel; do
-      grep -qxF "$image" "$verified" && continue
-      if have "$image" && ! intact "$image" "$sentinel"; then
-        echo "Removing truncated $image" >&2
-        podman image rm --force "$image" > /dev/null
+    # A pull can be cut short the same way a load can, so a truncated image is
+    # dropped and fetched again rather than trusted. Anything load() already
+    # proved good is skipped, since verifying it again would start a container
+    # for nothing.
+    if ! grep -qxF ${pinned} "$verified"; then
+      if have ${pinned} && ! intact ${pinned} ${coreSentinel}; then
+        echo "Removing truncated ${pinned}" >&2
+        podman image rm --force ${pinned} > /dev/null
       fi
-      if ! have "$image"; then
-        podman pull "$image"
+      if ! have ${pinned}; then
+        podman pull ${pinned}
       fi
-    done <<'IMAGES'
-    ${bootstrap} ${sentinelFor bootstrap}
-    ${core} ${sentinelFor core}
-    IMAGES
+    fi
   '';
 
   # The writable store outlives the read-only one. Changing the release swaps
@@ -223,77 +250,105 @@ let
     }
   '';
 
-  installScript = ''
+  # Brings the store to the state this boot needs, then points `current` at the
+  # image the running generation names.
+  prepareScript = ''
     set -e
     have() { podman image inspect "$1" > /dev/null 2>&1; }
+
+    # The container is always given an --env-file, so it has to exist even when
+    # nothing was ever set. Empty means no overrides.
+    mkdir -p $(dirname ${environmentOnHost})
+    touch ${environmentOnHost}
 
     ${lib.optionalString (bakedStore == null) loadMachinery}
 
     ${lib.optionalString (bakedStore == null) ''
       ${lib.concatMapStringsSep "\n" (image: ''
-        load ${qualify image.image} ${image.archive} ${sentinelFor image.image}
-      '') cfg.container.images}
-
-      # Interim: the bootstrap decides whether to pull by asking for a tag with
-      # the short name from startup.json, and Podman only ever reports the
-      # qualified one, so a loaded image looks absent and gets pulled over from
-      # the registry. These tags make the check match. Delete them once a
-      # published bootstrap image normalizes the names itself.
-      ${lib.concatMapStringsSep "\n" (image: ''
-        podman tag ${qualify image.image} ${image.image} 2> /dev/null || true
+        load ${qualify image.image} ${image.archive} ${coreSentinel}
       '') cfg.container.images}
 
       ${pullScript}
     ''}
 
-    # Set once and left alone. Tagging on every boot would move the fallback
-    # to whatever the card shipped, undoing the version the vehicle is on.
-    #
-    # Only for loaded archives: the store already carries :factory as a name on
-    # the read-only record, and tagging here would copy that record into the
-    # writable store, where its layers cannot be resolved.
-    ${lib.optionalString (bakedStore == null) ''
-      if ! have ${factory}; then
-        podman tag ${core} ${factory}
-      fi
-    ''}
-
-    # Runs before the container below, which is created on whatever image the
-    # store provides now.
     ${lib.optionalString (bakedStore != null) reconcileStore}
 
-    # Only create. A container the version chooser replaced is a different one
-    # under the same name, and it has to survive the reboot.
-    if ! podman inspect --type container ${container} > /dev/null 2>&1; then
-      podman create -t \
-        --restart unless-stopped \
-        --name ${container} \
-        --net=host \
-        -v /root/.config/blueos/bootstrap:/root/.config/bootstrap \
-        -v /var/run/docker.sock:/var/run/docker.sock \
-        -v /var/logs/blueos:/var/logs/blueos \
-        -e BLUEOS_CONFIG_PATH=/root/.config/blueos \
-        ${bootstrap}
+    # The image the running generation names. release.json is part of the
+    # generation, so activating one changes what this reads and rolling back
+    # changes it back: that is the whole mechanism.
+    desired=$(sed -n 's/.*"container":"\([^"]*\)".*/\1/p' /etc/blueos/release.json)
+    if [ -z "$desired" ]; then
+      echo "the running generation names no container image, leaving current alone" >&2
+      exit 0
     fi
 
-    podman start ${container}
+    # Only converge when the generation changed. A manual
+    # 'podman tag <new> current' has to survive reboots, and re-applying the
+    # generation's image on every boot would silently undo it.
+    running=$(readlink -f /run/current-system)
+    if [ "$(cat ${appliedMarker} 2>/dev/null || true)" = "$running" ]; then
+      exit 0
+    fi
+
+    if ! have "$desired"; then
+      echo "the running generation names $desired, which is not in the store" >&2
+      echo "leaving current alone so the container can still start" >&2
+      exit 0
+    fi
+
+    # The gate showed a tag on a read-only-store image *moves* the name rather
+    # than adding a second one, so this is safe to repeat.
+    podman tag "$desired" ${current} > /dev/null
+
+    # A writable record can outlive the store it was built against: the card
+    # carries a new squashfs, the record still owns the name, and its layers are
+    # in the old one. It resolves and then fails to run. Re-tagging does not
+    # help because the name is not the problem, so the record is dropped by id
+    # and the tag re-applied from the read-only original.
+    #
+    # Testing "does it run" rather than "is it a duplicate" is what makes this
+    # cover every version of that staleness, including one this code cannot
+    # predict.
+    if ! podman run --rm --log-driver=none --entrypoint /bin/sh ${current} \
+      -c "test -s ${coreSentinel}" > /dev/null 2>&1; then
+      echo "${current} does not run, dropping the writable record holding it" >&2
+      stale=$(podman image inspect -f '{{.Id}}' ${current} 2>/dev/null || true)
+      if [ -n "$stale" ]; then
+        podman image rm --force "$stale" > /dev/null 2>&1 || true
+      fi
+      podman tag "$desired" ${current} > /dev/null
+    fi
+
+    mkdir -p $(dirname ${appliedMarker})
+    printf '%s\n' "$running" > ${appliedMarker}
   '';
 in
 {
   imports = [
     ./options.nix
     ./host.nix
+    # The generation records which image it runs, which is what the converge
+    # step reads. Without this the guest has no release.json at all.
+    ./version.nix
   ];
 
   config = mkIf cfg.enable {
     assertions = [
       {
-        assertion = lib.all (
-          image: qualify image.image == core || qualify image.image == bootstrap
-        ) cfg.container.images;
-        message = "Every image in services.blueos.container.images has to be the one services.blueos.container.coreImage/bootstrapImage and container.tag name, since a loaded archive keeps its own tag rather than taking the one it is started from.";
+        assertion = lib.all (image: qualify image.image == pinned) cfg.container.images;
+        message = "Every image in services.blueos.container.images has to be the one container.coreImage and container.tag name, since a loaded archive keeps its own tag rather than taking the one it is started from.";
+      }
+      {
+        # A generation that names an image nothing ships would boot into a
+        # converge step with nothing to point `current` at.
+        assertion = cfg.container.containerImage != null;
+        message = "A guest needs services.blueos.container.containerImage set, because it records which image the generation runs.";
       }
     ];
+
+    # The generation's own answer to "which image do I run". Defaulted from the
+    # tag the card ships, so a build that says nothing still names something.
+    services.blueos.container.containerImage = mkDefault pinned;
 
     # rpi/common.nix gives both deployments a bootcount U-Boot, but only
     # native.nix imports rollback.nix, which is what writes the good.conf its
@@ -343,8 +398,14 @@ in
 
     environment.etc."dhcpcd.conf".text = "";
 
+    # The marker the services check to recognise this deployment, bound into the
+    # container at /etc/NIXOS.
+    environment.etc."NIXOS".text = "";
+
     systemd.tmpfiles.rules = [
       "d /root/.config/blueos/bootstrap 0755 root root -"
+      "d /root/.config/blueos/config 0755 root root -"
+      "d /var/lib/blueos/updates 0755 root root -"
       "d /root/.docker 0755 root root -"
       "d /root/.majortom 0755 root root -"
       "d /home/${cfg.user.name}/.docker 0755 ${cfg.user.name} users -"
@@ -360,52 +421,60 @@ in
       # for `offline = false` keeps it, since that one really does pull.
       NetworkManager-wait-online.enable = mkDefault (bakedStore == null);
 
-      # Seeds only. The version chooser rewrites the file, so overwriting it on
-      # every boot would undo the version the vehicle is on.
-      blueos-startup-json = {
-        description = "Seed the BlueOS bootstrap startup.json";
+      # Separate from the container because it has to finish before `podman run`
+      # names an image, and on a card carrying archives that takes minutes. The
+      # container unit must not be in "activating" meanwhile, or
+      # multi-user.target waits for it.
+      blueos-core-prepare = {
+        description = "Prepare the BlueOS image store and point current at the generation's image";
         wantedBy = [ "multi-user.target" ];
-        before = [ "blueos-bootstrap.service" ];
+        before = [ "blueos-core.service" ];
+        after =
+          [
+            "podman.service"
+            "local-fs.target"
+          ]
+          ++ lib.optional (bakedStore != null) "blueos-podman-store.service";
+        requires = [ "podman.service" ];
+        path = [ podman ];
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
+          TimeoutStartSec = 0;
         };
-        script = ''
-          if [ ! -e /root/.config/blueos/bootstrap/startup.json ]; then
-            install -m 0644 ${startupJson} /root/.config/blueos/bootstrap/startup.json
-          fi
-        '';
+        script = prepareScript;
       };
 
-      blueos-bootstrap = {
-        description = "Create and start the BlueOS bootstrap container";
+      # systemd owns the container, so Restart= replaces the supervisor the
+      # bootstrap used to be. `--rm` creates it fresh from `current` on every
+      # start, which is what makes a tag moved by hand take effect on restart
+      # instead of being masked by a container created earlier.
+      blueos-core = {
+        description = "BlueOS core";
         wantedBy = [ "multi-user.target" ];
         after = [
-          "podman.socket"
-          "blueos-startup-json.service"
-        ]
-        ++ lib.optional (bakedStore != null) "blueos-podman-store.service";
-        requires = [ "podman.socket" ];
+          "podman.service"
+          "blueos-core-prepare.service"
+        ];
+        requires = [
+          "podman.service"
+          "blueos-core-prepare.service"
+        ];
         path = [ podman ];
-
-        # Not a oneshot: a oneshot stays in "activating" until the script
-        # exits, so multi-user.target would wait for the image work, which is
-        # minutes when a card has to load an archive. exec lets the boot finish
-        # and BlueOS appear when the container actually starts.
-        #
-        # No restart, because this script is the one thing that must not be
-        # run twice at once. Restarting it kills a `podman load` partway and
-        # starts the next attempt on the half-unpacked layers, which is how a
-        # present but truncated image is made. Every boot runs it again anyway,
-        # so a failure is already retried there.
         serviceConfig = {
           Type = "exec";
-          RemainAfterExit = true;
+          Restart = "always";
+          RestartSec = 5;
           TimeoutStartSec = 0;
-          Restart = "no";
+          TimeoutStopSec = 60;
+          ExecStart =
+            "${podman}/bin/podman run --rm --name ${container} --network host --privileged"
+            + " --env ${lib.escapeShellArg "BLUEOS_ENVIRONMENT_FILE=${environmentInContainer}"}"
+            + " --env-file ${environmentOnHost}"
+            + lib.concatStrings (lib.mapAttrsToList volumeArg coreBinds)
+            + " "
+            + current;
         };
-        unitConfig.StartLimitIntervalSec = 0;
-        script = installScript;
       };
 
       sshd = {

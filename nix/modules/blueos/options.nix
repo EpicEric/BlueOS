@@ -138,22 +138,39 @@ in
         default = "master";
         example = "1.4.7";
         description = ''
-          Tag of the BlueOS containers this host runs. It is the only thing that
-          decides which BlueOS is installed: the version chooser moves it
-          forward through the container runtime, not through NixOS generations.
+          Tag of the BlueOS image this card ships. A guest names the image it
+          runs in `containerImage`, so this is only the tag the store carries.
+        '';
+      };
+
+      containerImage = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "docker.io/bluerobotics/blueos-core:1.5.0";
+        description = ''
+          Fully qualified image reference this generation runs.
+
+          A guest records it in `release.json`, and the unit that starts the
+          container reads it back and points `current` at it. That is what makes
+          rollback cover the container as well as the OS: the reference lives in
+          the generation, so reverting the system profile reverts the image the
+          next boot converges to.
+
+          Null leaves it out, which is right for a deployment that does not run
+          BlueOS as a container.
         '';
       };
 
       coreImage = mkOption {
         type = types.str;
         default = "bluerobotics/blueos-core";
-        description = "Repository the bootstrap container starts BlueOS from.";
+        description = "Repository the BlueOS container runs from.";
       };
 
       bootstrapImage = mkOption {
         type = types.str;
         default = "bluerobotics/blueos-bootstrap";
-        description = "Repository of the bootstrap container itself.";
+        description = "Repository of the bootstrap container, which a guest no longer runs.";
       };
 
       images = mkOption {

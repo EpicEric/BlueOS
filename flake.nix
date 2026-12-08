@@ -184,6 +184,7 @@
           tag ? null,
           cache ? null,
           offline ? true,
+          extraModules ? [ ],
         }:
         let
           containerTag = if tag != null then tag else release.tag;
@@ -211,15 +212,19 @@
           ]
           ++ lib.optional bakeImages {
             services.blueos.container = {
-              images = release.images;
+              # Only the core image: the guest starts the container itself now,
+              # so the bootstrap archive would be dead weight on the card.
+              images = [ release.core ];
               # The archives keep the repository they were built under, so the
               # options that name it have to follow the release rather than
               # keep the bluerobotics default.
               coreImage = lib.removeSuffix ":${release.tag}" release.core.image;
-              bootstrapImage = lib.removeSuffix ":${release.tag}" release.bootstrap.image;
             };
           }
-          ++ lib.optional (cache != null) { services.blueos.cache = cache; };
+          ++ lib.optional (cache != null) { services.blueos.cache = cache; }
+          # The retag probe is a diagnostic image, not a released one: it exists
+          # to answer a question about the image store on real hardware.
+          ++ extraModules;
         };
 
       mkQemuGuest =
@@ -335,6 +340,19 @@
 
         blueos-pi4-guest = mkGuestImage { board = "4"; };
         blueos-pi5-guest = mkGuestImage { board = "5"; };
+
+        # Diagnostic images for the Podman-guest redesign. They boot the guest
+        # unchanged and add one unit that tests whether a read-only-store image
+        # can be re-pointed with `podman tag`, writing the answer to
+        # RETAG-PROBE.txt on the FAT partition. Not release artefacts.
+        blueos-pi4-guest-retag-probe = mkGuestImage {
+          board = "4";
+          extraModules = [ ./nix/tests/retag-probe-module.nix ];
+        };
+        blueos-pi5-guest-retag-probe = mkGuestImage {
+          board = "5";
+          extraModules = [ ./nix/tests/retag-probe-module.nix ];
+        };
 
         blueos-guest = mkQemuGuest {
           name = "guest";
